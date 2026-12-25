@@ -2,7 +2,7 @@ extends Node
 ## Static game content for OATHFALL: heroes, abilities, enemies, relics, acts and map.
 
 const TITLE := "OATHFALL"
-const SUBTITLE := "A Grimdark Match-Four RPG"
+const SUBTITLE := "A Grimdark Match-Three RPG"
 
 const HERO_ORDER: Array[String] = ["knight", "ranger", "sorcerer"]
 

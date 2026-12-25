@@ -1,6 +1,6 @@
 class_name GrimSigils
 extends RefCounted
-## Hand-drawn vector sigils used for tokens, relics, abilities and map markers.
+## Hand-drawn vector sigils used for gems, relics, abilities and map markers.
 
 
 static func _p(c: Vector2, r: float, x: float, y: float) -> Vector2:

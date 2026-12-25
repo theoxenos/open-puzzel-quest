@@ -1,18 +1,30 @@
 #!/usr/bin/env python3
 """Monte-Carlo balance simulator for OATHFALL (mirrors the Godot rules).
-Run: python3 tools/balance_sim.py [runs]
+
+Battles are fought on a shared 8x8 sigil board (six gem types): swap two
+orthogonally adjacent sigils, resolve 3+ matches into Oathstrike triggers,
+and let gravity cascades chain. Run progression (heroes, relics, abilities,
+camps, enemies, acts, rewards and XP) matches scripts/core/game_data.gd.
+
+Run: python3 tools/balance_sim.py [runs] [hero_id]
 """
 import random, sys, os, math, copy, statistics
 from collections import Counter
 
-COLS, ROWS = 7, 6
-EMPTY, P, E = 0, 1, 2
+COLS, ROWS = 8, 8
+GEMS = 6
+SIZE = COLS * ROWS
+EMPTY = -1
+P, E = 1, 2  # acting side markers (the sigils themselves have no owner)
 
 # ---------------------------------------------------------------- data
 HEROES = {
-    "knight": dict(name="Knight", hp=66, oath=8, aether=4, abilities=["shield_bash", "lay_on_hands", "iron_vow"]),
-    "ranger": dict(name="Ranger", hp=56, oath=10, aether=4, abilities=["pinning_shot", "hunters_mark", "volley"]),
-    "sorcerer": dict(name="Sorcerer", hp=48, oath=7, aether=4, abilities=["arcane_bolt", "siphon_flame", "pyre_of_judgement"]),
+    "knight": dict(name="Ser Aldric Vane", hp=66, oath=8, aether=4,
+                   abilities=["shield_bash", "lay_on_hands", "iron_vow"]),
+    "ranger": dict(name="Wren Shadowmoor", hp=56, oath=10, aether=4,
+                   abilities=["pinning_shot", "hunters_mark", "volley"]),
+    "sorcerer": dict(name="Elowen Grimm", hp=48, oath=7, aether=4,
+                     abilities=["arcane_bolt", "siphon_flame", "pyre_of_judgement"]),
 }
 
 ENEMIES = {
@@ -52,270 +64,478 @@ RELIC_PRIORITY = {
     "sorcerer": ["witchfire_wick", "oathkeepers_seal", "twin_fangs", "hunters_ledger", "ember_sigil", "raven_feather",
                  "iron_rose", "blighted_chalice", "aegis_shard", "executioners_hood", "saints_ashes", "gilded_idol", "thorned_gauntlet"],
 }
-TEMPLE = {"knight": 1.2, "ranger": 1.1, "sorcerer": 1.15}  # unused placeholder
+# ---------------------------------------------------------------- RNG
+MASK64 = (1 << 64) - 1
 
-# ---------------------------------------------------------------- board logic
+
+class GemRNG:
+    """Small deterministic xorshift* RNG whose state can be cloned cheaply."""
+    __slots__ = ("s",)
+
+    DEFAULT_SEED = 0x9E3779B97F4A7C15
+
+    def __init__(self, seed=None):
+        if seed is None or int(seed) & MASK64 == 0:
+            seed = self.DEFAULT_SEED
+        self.s = int(seed) & MASK64
+
+    @staticmethod
+    def from_state(state):
+        r = GemRNG.__new__(GemRNG)
+        r.s = int(state) & MASK64 or GemRNG.DEFAULT_SEED
+        return r
+
+    def clone(self):
+        r = GemRNG.__new__(GemRNG)
+        r.s = self.s
+        return r
+
+    def rand6(self):
+        x = self.s
+        x ^= (x >> 12)
+        x ^= (x << 25) & MASK64
+        x ^= (x >> 27)
+        self.s = x
+        return ((x * 2685821657736338717) & MASK64) % GEMS
+
+
+def godot_round(x):
+    """Godot's round(): nearest integer, ties away from zero."""
+    return int(math.floor(x + 0.5)) if x >= 0 else int(math.ceil(x - 0.5))
+
+
+# ---------------------------------------------------------------- match-3 board
+# Precomputed column traversal order (bottom row to top row) and masks for
+# contiguous vertical runs, used by match detection.
+COL_INDICES = [[r * COLS + c for r in range(ROWS - 1, -1, -1)] for c in range(COLS)]
+COL_RUN_MASKS = [[[0] * (ROWS + 1) for _ in range(ROWS)] for _ in range(COLS)]
+for _c in range(COLS):
+    for _r in range(ROWS):
+        _m = 0
+        for _ln in range(1, ROWS - _r + 1):
+            _m |= 1 << ((_r + _ln - 1) * COLS + _c)
+            COL_RUN_MASKS[_c][_r][_ln] = _m
+
+
+def find_matches(g):
+    """Returns (triggers, matched_cell_bitmask) for all current 3+ runs.
+
+    Horizontal and vertical runs are counted separately (a crossing counts
+    both). Triggers: length 3 -> 1, length 4 -> 2, length 5+ -> 3.
+    """
+    trig = 0
+    mask = 0
+    for r in range(ROWS):
+        base = r * COLS
+        c = 0
+        while c < COLS:
+            t = g[base + c]
+            c2 = c + 1
+            while c2 < COLS and g[base + c2] == t:
+                c2 += 1
+            ln = c2 - c
+            if ln >= 3:
+                trig += 3 if ln >= 5 else ln - 2
+                mask |= ((1 << ln) - 1) << (base + c)
+            c = c2
+    for c in range(COLS):
+        r = 0
+        while r < ROWS:
+            t = g[r * COLS + c]
+            r2 = r + 1
+            while r2 < ROWS and g[r2 * COLS + c] == t:
+                r2 += 1
+            ln = r2 - r
+            if ln >= 3:
+                trig += 3 if ln >= 5 else ln - 2
+                mask |= COL_RUN_MASKS[c][r][ln]
+            r = r2
+    return trig, mask
+
+
+def run_triggers_at(g, idx):
+    """Trigger count of horizontal + vertical runs through idx (assuming idx
+    is part of a just-completed swap)."""
+    r = idx >> 3
+    c = idx & 7
+    t = g[idx]
+    base = r * COLS
+    l = c
+    while l > 0 and g[base + l - 1] == t:
+        l -= 1
+    rr = c
+    while rr < COLS - 1 and g[base + rr + 1] == t:
+        rr += 1
+    ln = rr - l + 1
+    out = (3 if ln >= 5 else ln - 2) if ln >= 3 else 0
+    u = r
+    while u > 0 and g[(u - 1) * COLS + c] == t:
+        u -= 1
+    d = r
+    while d < ROWS - 1 and g[(d + 1) * COLS + c] == t:
+        d += 1
+    ln = d - u + 1
+    if ln >= 3:
+        out += 3 if ln >= 5 else ln - 2
+    return out
+
+
+def match_at(g, idx):
+    r = idx >> 3
+    c = idx & 7
+    t = g[idx]
+    base = r * COLS
+    n = 1
+    cc = c - 1
+    while cc >= 0 and g[base + cc] == t:
+        n += 1
+        cc -= 1
+    cc = c + 1
+    while cc < COLS and g[base + cc] == t:
+        n += 1
+        cc += 1
+    if n >= 3:
+        return True
+    n = 1
+    rr = r - 1
+    while rr >= 0 and g[rr * COLS + c] == t:
+        n += 1
+        rr -= 1
+    rr = r + 1
+    while rr < ROWS and g[rr * COLS + c] == t:
+        n += 1
+        rr += 1
+    return n >= 3
+
+
+def has_valid_swap(g):
+    for r in range(ROWS):
+        base = r * COLS
+        for c in range(COLS - 1):
+            i = base + c
+            j = i + 1
+            if g[i] != g[j]:
+                g[i], g[j] = g[j], g[i]
+                ok = match_at(g, i) or match_at(g, j)
+                g[i], g[j] = g[j], g[i]
+                if ok:
+                    return True
+    for r in range(ROWS - 1):
+        base = r * COLS
+        nb = base + COLS
+        for c in range(COLS):
+            i = base + c
+            j = nb + c
+            if g[i] != g[j]:
+                g[i], g[j] = g[j], g[i]
+                ok = match_at(g, i) or match_at(g, j)
+                g[i], g[j] = g[j], g[i]
+                if ok:
+                    return True
+    return False
+
+
+def legal_swaps_with_static(g):
+    """All legal swaps as (idx_a, idx_b, first_wave_triggers), deterministic order."""
+    out = []
+    for r in range(ROWS):
+        base = r * COLS
+        for c in range(COLS - 1):
+            i = base + c
+            j = i + 1
+            if g[i] != g[j]:
+                g[i], g[j] = g[j], g[i]
+                t = run_triggers_at(g, i) + run_triggers_at(g, j)
+                g[i], g[j] = g[j], g[i]
+                if t:
+                    out.append((i, j, t))
+    for r in range(ROWS - 1):
+        base = r * COLS
+        nb = base + COLS
+        for c in range(COLS):
+            i = base + c
+            j = nb + c
+            if g[i] != g[j]:
+                g[i], g[j] = g[j], g[i]
+                t = run_triggers_at(g, i) + run_triggers_at(g, j)
+                g[i], g[j] = g[j], g[i]
+                if t:
+                    out.append((i, j, t))
+    return out
+
+
+def best_static_immediate(g):
+    """Best first-wave trigger count available from a stable board (static leaf)."""
+    best = 0
+    for r in range(ROWS):
+        base = r * COLS
+        for c in range(COLS - 1):
+            i = base + c
+            j = i + 1
+            if g[i] != g[j]:
+                g[i], g[j] = g[j], g[i]
+                t = run_triggers_at(g, i) + run_triggers_at(g, j)
+                g[i], g[j] = g[j], g[i]
+                if t > best:
+                    best = t
+    for r in range(ROWS - 1):
+        base = r * COLS
+        nb = base + COLS
+        for c in range(COLS):
+            i = base + c
+            j = nb + c
+            if g[i] != g[j]:
+                g[i], g[j] = g[j], g[i]
+                t = run_triggers_at(g, i) + run_triggers_at(g, j)
+                g[i], g[j] = g[j], g[i]
+                if t > best:
+                    best = t
+    return best
+
+
+def generate_board(rng):
+    """Full 8x8 board with no initial matches and at least one legal swap."""
+    while True:
+        g = [0] * SIZE
+        for r in range(ROWS):
+            base = r * COLS
+            for c in range(COLS):
+                f1 = -1
+                f2 = -1
+                if c >= 2:
+                    a = g[base + c - 1]
+                    b = g[base + c - 2]
+                    if a == b:
+                        f1 = a
+                if r >= 2:
+                    a = g[base - COLS + c]
+                    b = g[base - 2 * COLS + c]
+                    if a == b:
+                        f2 = a
+                t = rng.rand6()
+                while t == f1 or t == f2:
+                    t = rng.rand6()
+                g[base + c] = t
+        if has_valid_swap(g):
+            return g
+
+
+def clear_and_fill(g, mask, rng):
+    """Remove matched cells, compact columns down, refill from the top."""
+    while mask:
+        lsb = mask & -mask
+        g[lsb.bit_length() - 1] = EMPTY
+        mask ^= lsb
+    for c in range(COLS):
+        w = (ROWS - 1) * COLS + c
+        for idx in COL_INDICES[c]:
+            v = g[idx]
+            if v != EMPTY:
+                if w != idx:
+                    g[w] = v
+                    g[idx] = EMPTY
+                w -= COLS
+        while w >= c:
+            g[w] = rng.rand6()
+            w -= COLS
+
+
+def simulate_resolve(g, rng):
+    """Fully resolve cascades on grid `g` with cloned rng, returning total triggers.
+
+    Mutates `g` and `rng`; redeals if the stable board has no legal swaps.
+    """
+    total = 0
+    while True:
+        trig, mask = find_matches(g)
+        if trig == 0:
+            break
+        total += trig
+        clear_and_fill(g, mask, rng)
+    if not has_valid_swap(g):
+        g[:] = generate_board(rng)
+    return total
+
+
 class Board:
     __slots__ = ("g",)
 
-    def __init__(self):
-        self.g = [[0] * COLS for _ in range(ROWS)]
+    def __init__(self, rng):
+        self.g = generate_board(rng)
 
-    def clone(self):
-        b = Board.__new__(Board)
-        b.g = [row[:] for row in self.g]
-        return b
+    def reset(self, rng):
+        self.g = generate_board(rng)
 
-    def can_drop(self, c):
-        return self.g[0][c] == 0
+    def has_valid_swap(self):
+        return has_valid_swap(self.g)
 
-    def landing(self, c):
-        for r in range(ROWS - 1, -1, -1):
-            if self.g[r][c] == 0:
-                return r
-        return -1
-
-    def place(self, c, owner):
-        r = self.landing(c)
-        if r >= 0:
-            self.g[r][c] = owner
-        return r
-
-    def is_full(self):
-        return all(self.g[0][c] != 0 for c in range(COLS))
-
-    def find_lines(self):
-        runs = []
-        for dr, dc in ((0, 1), (1, 0), (1, 1), (1, -1)):
-            for r in range(ROWS):
-                for c in range(COLS):
-                    o = self.g[r][c]
-                    if o == 0:
-                        continue
-                    pr, pc = r - dr, c - dc
-                    if 0 <= pr < ROWS and 0 <= pc < COLS and self.g[pr][pc] == o:
-                        continue
-                    cells = []
-                    rr, cc = r, c
-                    while 0 <= rr < ROWS and 0 <= cc < COLS and self.g[rr][cc] == o:
-                        cells.append((cc, rr))
-                        rr += dr
-                        cc += dc
-                    if len(cells) >= 4:
-                        runs.append((o, cells, len(cells) - 3))
-        return runs
-
-    def resolve_all(self):
-        p = e = 0
-        while True:
-            runs = self.find_lines()
-            if not runs:
-                break
-            cells = set()
-            for o, cs, trig in runs:
-                if o == P:
-                    p += trig
-                else:
-                    e += trig
-                cells.update(cs)
-            for c, r in cells:
-                self.g[r][c] = 0
-            self.gravity()
-        return p, e
-
-    def gravity(self):
-        for c in range(COLS):
-            w = ROWS - 1
-            for r in range(ROWS - 1, -1, -1):
-                if self.g[r][c] != 0:
-                    self.g[w][c] = self.g[r][c]
-                    if w != r:
-                        self.g[r][c] = 0
-                    w -= 1
-
-    def winning_moves(self, owner):
-        out = []
-        for c in range(COLS):
-            r = self.landing(c)
-            if r < 0:
-                continue
-            self.g[r][c] = owner
-            if self._has_line(r, c, owner):
-                out.append(c)
-            self.g[r][c] = 0
-        return out
-
-    def _has_line(self, r, c, owner):
-        for dr, dc in ((0, 1), (1, 0), (1, 1), (1, -1)):
-            n = 1
-            rr, cc = r + dr, c + dc
-            while 0 <= rr < ROWS and 0 <= cc < COLS and self.g[rr][cc] == owner:
-                n += 1; rr += dr; cc += dc
-            rr, cc = r - dr, c - dc
-            while 0 <= rr < ROWS and 0 <= cc < COLS and self.g[rr][cc] == owner:
-                n += 1; rr -= dr; cc -= dc
-            if n >= 4:
-                return True
-        return False
-
-    def window_heuristic(self, owner):
-        opp = E if owner == P else P
-        total = 0.0
-        for dr, dc in ((0, 1), (1, 0), (1, 1), (1, -1)):
-            for r in range(ROWS):
-                for c in range(COLS):
-                    er, ec = r + dr * 3, c + dc * 3
-                    if not (0 <= er < ROWS and 0 <= ec < COLS):
-                        continue
-                    mine = 0; ok = True
-                    for i in range(4):
-                        v = self.g[r + dr * i][c + dc * i]
-                        if v == owner:
-                            mine += 1
-                        elif v == opp:
-                            ok = False; break
-                    if not ok:
-                        continue
-                    if mine == 3: total += 14.0
-                    elif mine == 2: total += 2.6
-                    elif mine == 1: total += 0.35
-        return total
-
-    def center_score(self, owner):
-        w = (0.0, 0.5, 1.4, 3.0, 1.4, 0.5, 0.0)
-        return sum(w[c] for c in range(COLS) for r in range(ROWS) if self.g[r][c] == owner)
-
-    def evaluate(self, owner):
-        opp = E if owner == P else P
-        return (len(self.winning_moves(owner)) * 26.0 - len(self.winning_moves(opp)) * 34.0
-                + self.window_heuristic(owner) - 1.12 * self.window_heuristic(opp)
-                + self.center_score(owner) - 1.05 * self.center_score(opp))
+    def valid_swaps(self):
+        return legal_swaps_with_static(self.g)
 
 
-WIN_V, LOSS_V = 160.0, 165.0
+# ---------------------------------------------------------------- AI
+TRIGGER_VALUE = 100.0
+LEAF_WEIGHT = 0.35
 INF = 1e18
 
 
-def search_ai(b, depth, turn, maximizing_owner, alpha, beta):
-    """Value from maximizing_owner's perspective."""
-    if depth <= 0:
-        return b.evaluate(maximizing_owner)
-    moves = [c for c in range(COLS) if b.can_drop(c)]
-    if not moves:
-        return b.evaluate(maximizing_owner)
-    other = E if maximizing_owner == P else P
-    if turn == maximizing_owner:
-        best = -INF
-        for c in moves:
-            ch = b.clone(); ch.place(c, turn); pt, et = ch.resolve_all()
-            gain = (et * WIN_V - pt * LOSS_V) if maximizing_owner == E else (pt * WIN_V - et * LOSS_V)
-            val = gain + (search_ai(ch, depth - 1, other, maximizing_owner, alpha, beta) if depth > 1 else ch.evaluate(maximizing_owner))
-            if val > best: best = val
-            if val > alpha: alpha = val
-            if alpha >= beta: break
-        return best
-    else:
-        best = INF
-        for c in moves:
-            ch = b.clone(); ch.place(c, turn); pt, et = ch.resolve_all()
-            gain = (et * WIN_V - pt * LOSS_V) if maximizing_owner == E else (pt * WIN_V - et * LOSS_V)
-            val = gain + (search_ai(ch, depth - 1, maximizing_owner, maximizing_owner, alpha, beta) if depth > 1 else ch.evaluate(maximizing_owner))
-            if val < best: best = val
-            if val < beta: beta = val
-            if alpha >= beta: break
-        return best
+def best_player_reply_value(g, rng_state):
+    """Minimum enemy score after the player's best one-ply reply.
+
+    Player swaps are fully resolved with cloned deterministic RNG state; the
+    leaf favours the enemy, who is then the side to move.
+    """
+    swaps = legal_swaps_with_static(g)
+    if not swaps:
+        rng = GemRNG.from_state(rng_state)
+        g[:] = generate_board(rng)
+        swaps = legal_swaps_with_static(g)
+    best_trig = -1
+    tied_boards = []
+    for i, j, _ in swaps:
+        gg = g[:]
+        gg[i], gg[j] = gg[j], gg[i]
+        rng = GemRNG.from_state(rng_state)
+        p_trig = simulate_resolve(gg, rng)
+        if p_trig > best_trig:
+            best_trig = p_trig
+            tied_boards = [gg]
+        elif p_trig == best_trig:
+            tied_boards.append(gg)
+    # The trigger term (100 each) dominates the small leaf; the player breaks
+    # ties by leaving the enemy the least immediate value.
+    leaf = min(best_static_immediate(gg) for gg in tied_boards)
+    return -best_trig * TRIGGER_VALUE + LEAF_WEIGHT * leaf
 
 
-def choose_move(state, owner, depth, rng=None):
-    moves = [c for c in range(COLS) if state.can_drop(c)]
-    if not moves:
-        return -1
-    opp = E if owner == P else P
-    own_w = state.winning_moves(owner)
-    opp_w = state.winning_moves(opp)
-    if own_w:
-        cand = own_w
-    elif opp_w:
-        cand = opp_w
-    else:
-        cand = moves
-    best_c, best_v = cand[0], -INF
-    for c in cand:
-        ch = state.clone(); ch.place(c, owner); pt, et = ch.resolve_all()
-        gain = (pt * WIN_V - et * LOSS_V) if owner == P else (et * WIN_V - pt * LOSS_V)
-        if depth > 1:
-            val = gain + search_ai(ch, depth - 1, opp, owner, -INF, INF)
-        else:
-            val = gain + ch.evaluate(owner)
-        if rng:
-            val += rng.uniform(-0.6, 0.6)
-        if val > best_v:
-            best_v, best_c = val, c
-    return best_c
+def choose_enemy_swap(g, rng_state, depth):
+    """Deterministic AI swap choice for the enemy.
+
+    Every legal swap is applied on a clone and fully resolved with a clone of
+    the current RNG state. Depth 1 scores immediate enemy triggers plus a small
+    static leaf (player to move: negative). Depth 2 additionally evaluates the
+    player's best one-ply reply for every enemy candidate, then adds a small
+    static leaf for the enemy (side to move after the reply).
+    """
+    swaps = legal_swaps_with_static(g)
+    if not swaps:
+        return None
+    depth = max(1, int(depth or 1))
+    resolved = []
+    for i, j, static_t in swaps:
+        gg = g[:]
+        gg[i], gg[j] = gg[j], gg[i]
+        rng = GemRNG.from_state(rng_state)
+        total = simulate_resolve(gg, rng)
+        resolved.append((total, static_t, i, j, gg, rng.s))
+    if depth <= 1:
+        best_score = -INF
+        best_pair = None
+        for total, _static_t, i, j, gg, _rs in resolved:
+            # Side to move after the enemy's move is the player: negative leaf.
+            score = total * TRIGGER_VALUE - LEAF_WEIGHT * best_static_immediate(gg)
+            if score > best_score:
+                best_score = score
+                best_pair = (i, j)
+        return best_pair
+    resolved.sort(key=lambda item: (-item[0], -item[1], item[2], item[3]))
+    best_score = -INF
+    best_pair = None
+    for total, _static_t, i, j, gg, rs in resolved:
+        reply_val = best_player_reply_value(gg, rs)
+        score = total * TRIGGER_VALUE + reply_val
+        if score > best_score:
+            best_score = score
+            best_pair = (i, j)
+    return best_pair
 
 
 # ---------------------------------------------------------------- combat
 class Battle:
     def __init__(self, hero_id, enemy_id, st, rng, ai_depth=None):
-        self.hero_id = hero_id; self.h = HEROES[hero_id]
-        self.eid = enemy_id; self.e = ENEMIES[enemy_id]
+        self.hero_id = hero_id
+        self.h = HEROES[hero_id]
+        self.eid = enemy_id
+        self.e = ENEMIES[enemy_id]
         self.st = st  # run state dict
-        self.rng = rng
         self.rel = set(st["relics"])
-        self.b = Board()
-        self.p_hp = st["hp"]; self.p_max = st["max_hp"]; self.p_block = 0; self.p_aether = self.h["aether"]
-        self.p_weak = 0; self.p_poison = 0
-        self.e_hp = self.e["hp"]; self.e_max = self.e["hp"]; self.e_block = 0
+        self.gem_rng = GemRNG(rng.getrandbits(64))
+        self.b = Board(self.gem_rng)
+        self.p_hp = max(1, min(st["hp"], st["max_hp"]))
+        self.p_max = st["max_hp"]
+        self.p_block = 0
+        self.p_aether = self.h["aether"]
+        self.p_weak = 0
+        self.p_poison = 0
+        self.e_hp = self.e["hp"]
+        self.e_max = self.e["hp"]
+        self.e_block = 0
         self.e_vuln = 2 if "hunters_ledger" in self.rel else 0
-        self.e_weak = 0; self.e_poison = 0
+        self.e_weak = 0
+        self.e_poison = 0
         self.special_in = self.e["every"]
-        self.next_oath_bonus = 0; self.next_oath_extra = 0
-        self.first_oath_done = False; self.iron_rose_used = False
+        self.next_oath_bonus = 0
+        self.next_oath_extra = 0
+        self.first_oath_done = False
+        self.iron_rose_used = False
         self.potion_used = False
-        self.ai_depth = ai_depth if ai_depth is not None else 2
+        self.ai_depth = int(ai_depth) if ai_depth is not None else int(self.e.get("depth", 2))
         self.stats = dict(turns=0, p_oaths=0)
-        self.done = False; self.win = False
+        self.done = False
+        self.win = False
 
     # --- damage helpers
     def deal_to_enemy(self, base, ignore_block=False):
         mult = 1.0
-        if self.p_weak > 0: mult *= 0.75
-        if self.e_vuln > 0: mult *= 1.5
-        raw = max(0, int(round(base * mult)))
+        if self.p_weak > 0:
+            mult *= 0.75
+        if self.e_vuln > 0:
+            mult *= 1.5
+        raw = max(0, godot_round(base * mult))
         blocked = 0
         if not ignore_block and self.e_block > 0:
-            blocked = min(self.e_block, raw); self.e_block -= blocked
+            blocked = min(self.e_block, raw)
+            self.e_block -= blocked
         dealt = raw - blocked
         self.e_hp = max(0, self.e_hp - dealt)
         return dealt, blocked
 
     def deal_to_player(self, base, pierce=False):
         mult = 0.75 if self.e_weak > 0 else 1.0
-        raw = max(0, int(round(base * mult)))
+        raw = max(0, godot_round(base * mult))
         blocked = 0
         if not pierce and self.p_block > 0:
-            blocked = min(self.p_block, raw); self.p_block -= blocked
+            blocked = min(self.p_block, raw)
+            self.p_block -= blocked
         dealt = raw - blocked
         self.p_hp = max(0, self.p_hp - dealt)
         if self.p_hp <= 0 and "iron_rose" in self.rel and not self.iron_rose_used:
-            self.iron_rose_used = True; self.p_hp = 1; self.p_block += 8
+            self.iron_rose_used = True
+            self.p_hp = 1
+            self.p_block += 8
         return dealt, blocked
 
     def heal_player(self, n):
-        before = self.p_hp; self.p_hp = min(self.p_max, self.p_hp + n); return self.p_hp - before
+        before = self.p_hp
+        self.p_hp = min(self.p_max, self.p_hp + n)
+        return self.p_hp - before
 
     def _cast(self, ab):
-        h = self.h; wick = "witchfire_wick" in self.rel
+        wick = "witchfire_wick" in self.rel
         bonus = (2 if self.hero_id == "sorcerer" else 0) + (2 if wick else 0)
         heal_b = 2 if wick else 0
         if ab == "shield_bash":
-            self.deal_to_enemy(6); self.p_block += 8
+            self.deal_to_enemy(6)
+            self.p_block += 8
         elif ab == "lay_on_hands":
             self.heal_player(14 + heal_b)
         elif ab == "iron_vow":
-            self.p_block += 12; self.next_oath_bonus += 6
+            self.p_block += 12
+            self.next_oath_bonus += 6
         elif ab == "pinning_shot":
-            self.deal_to_enemy(8); self.p_block += 6; self.e_weak = min(6, self.e_weak + 2)
+            self.deal_to_enemy(8)
+            self.p_block += 6
+            self.e_weak = min(6, self.e_weak + 2)
         elif ab == "hunters_mark":
             self.e_vuln = min(8, self.e_vuln + 2)
         elif ab == "volley":
@@ -323,15 +543,18 @@ class Battle:
         elif ab == "arcane_bolt":
             self.deal_to_enemy(8 + bonus)
         elif ab == "siphon_flame":
-            self.deal_to_enemy(4 + bonus); self.heal_player(4 + heal_b)
+            self.deal_to_enemy(4 + bonus)
+            self.heal_player(4 + heal_b)
         elif ab == "pyre_of_judgement":
-            self.deal_to_enemy(12 + bonus); self.e_vuln = min(8, self.e_vuln + 2)
+            self.deal_to_enemy(12 + bonus)
+            self.e_vuln = min(8, self.e_vuln + 2)
 
     def player_casts(self):
         guard = 0
         while guard < 10 and self.e_hp > 0:
             guard += 1
-            h = self.hero_id; a = self.p_aether
+            h = self.hero_id
+            a = self.p_aether
             choice = None
             if h == "knight":
                 if self.p_hp <= self.p_max - 10 and a >= 3 and (a >= 6 or self.p_hp < 0.72 * self.p_max):
@@ -372,16 +595,21 @@ class Battle:
     def apply_player_oath(self, triggers, chain):
         count = triggers
         if count > 0 and "twin_fangs" in self.rel and not self.first_oath_done:
-            self.first_oath_done = True; count += 1
+            self.first_oath_done = True
+            count += 1
         if count > 0 and self.next_oath_extra > 0:
-            count += self.next_oath_extra; self.next_oath_extra = 0
+            count += self.next_oath_extra
+            self.next_oath_extra = 0
         first = True
         for _ in range(count):
             base = self.st["oath_base"] + self.st.get("oath_bonus", 0)
-            if "ember_sigil" in self.rel: base += 2
-            if "executioners_hood" in self.rel and self.e_hp <= int(self.e_max * 0.35): base += 3
+            if "ember_sigil" in self.rel:
+                base += 2
+            if "executioners_hood" in self.rel and self.e_hp <= int(self.e_max * 0.35):
+                base += 3
             if first and self.next_oath_bonus > 0:
-                base += self.next_oath_bonus; self.next_oath_bonus = 0
+                base += self.next_oath_bonus
+                self.next_oath_bonus = 0
             first = False
             self.deal_to_enemy(base, ignore_block=(self.hero_id == "ranger"))
             self.p_aether = min(10, self.p_aether + 1 + (1 if "raven_feather" in self.rel else 0))
@@ -393,7 +621,7 @@ class Battle:
                 break
         self.stats["p_oaths"] += count
 
-    def apply_enemy_oath(self, triggers):
+    def apply_enemy_oath(self, triggers, chain):
         for _ in range(triggers):
             self.deal_to_player(self.e["oath_dmg"])
             if self.e["oath_block"]:
@@ -409,87 +637,149 @@ class Battle:
             if self.p_hp <= 0 or self.e_hp <= 0:
                 break
 
-    def resolve(self):
+    def resolve_waves(self, actor):
         chain = 0
-        while not self.done:
-            runs = self.b.find_lines()
-            if not runs:
+        while True:
+            triggers, mask = find_matches(self.b.g)
+            if triggers == 0:
                 break
             chain += 1
-            pt = sum(t for o, _, t in runs if o == P)
-            et = sum(t for o, _, t in runs if o == E)
-            if pt:
-                self.apply_player_oath(pt, chain)
-            if self.e_hp > 0 and et:
-                self.apply_enemy_oath(et)
+            if actor == P:
+                self.apply_player_oath(triggers, chain)
+            else:
+                self.apply_enemy_oath(triggers, chain)
             if self.e_hp <= 0:
-                self.done = True; self.win = True; return
+                self.done = True
+                self.win = True
+                return
             if self.p_hp <= 0:
-                self.done = True; self.win = False; return
-            cells = set()
-            for _, cs, _ in runs:
-                cells.update(cs)
-            for c, r in cells:
-                self.b.g[r][c] = 0
-            self.b.gravity()
-        if self.b.is_full():
-            self.b = Board()
+                self.done = True
+                self.win = False
+                return
+            clear_and_fill(self.b.g, mask, self.gem_rng)
+        if not self.b.has_valid_swap():
+            self.b.reset(self.gem_rng)
+
+    def choose_player_swap(self):
+        if not self.b.has_valid_swap():
+            self.b.reset(self.gem_rng)
+        swaps = self.b.valid_swaps()
+        state = self.gem_rng.s
+        best_total = -1
+        tied = []
+        for i, j, _ in swaps:
+            gg = self.b.g[:]
+            gg[i], gg[j] = gg[j], gg[i]
+            rng = GemRNG.from_state(state)
+            total = simulate_resolve(gg, rng)
+            if total > best_total:
+                best_total = total
+                tied = [(i, j, gg)]
+            elif total == best_total:
+                tied.append((i, j, gg))
+        if not tied:
+            return None
+        if len(tied) == 1:
+            return tied[0][0], tied[0][1]
+        # Small lookahead tie-break: leave the enemy the least immediate value.
+        best_pair = None
+        best_opp = INF
+        for i, j, gg in tied:
+            opp = best_static_immediate(gg)
+            if opp < best_opp:
+                best_opp = opp
+                best_pair = (i, j)
+        return best_pair
+
+    def execute_enemy_special(self):
+        sp = self.e["special"]
+        if "dmg" in sp:
+            self.deal_to_player(int(sp["dmg"]))
+        if "block" in sp:
+            self.e_block += int(sp["block"])
+        if "heal" in sp:
+            self.e_hp = min(self.e_max, self.e_hp + int(sp["heal"]))
+        if "poison" in sp:
+            self.p_poison += int(sp["poison"])
+        if "weak" in sp:
+            self.p_weak = min(6, self.p_weak + int(sp["weak"]))
+        if self.p_hp <= 0:
+            self.done = True
+            self.win = False
 
     def drink_if_needed(self):
-        if not self.potion_used and self.st["potions"] > 0 and self.p_hp <= int(self.p_max * 0.42) and self.p_hp < self.p_max:
-            self.st["potions"] -= 1; self.potion_used = True
+        if (not self.potion_used and self.st["potions"] > 0
+                and self.p_hp <= int(self.p_max * 0.42) and self.p_hp < self.p_max):
+            self.st["potions"] -= 1
+            self.potion_used = True
             self.heal_player(16)
 
     def player_turn(self):
+        # Start of turn: Block resets, Aegis Shard, Aether, Blight tick.
+        self.potion_used = False
         self.p_block = 4 if "aegis_shard" in self.rel else 0
         gain = 1 + (1 if "oathkeepers_seal" in self.rel else 0)
         self.p_aether = min(10, self.p_aether + gain)
         if self.p_poison > 0:
-            pd = self.p_poison; self.p_poison -= 1
+            pd = self.p_poison
+            self.p_poison -= 1
             self.deal_to_player(pd, pierce=True)
             if self.p_hp <= 0:
-                self.done = True; self.win = False; return
+                self.done = True
+                self.win = False
+                return
+        # Abilities and at most one potion before the swap.
         self.player_casts()
         if self.e_hp <= 0:
-            self.done = True; self.win = True; return
+            self.done = True
+            self.win = True
+            return
         self.drink_if_needed()
-        col = choose_move(self.b, P, 2, self.rng)
+        # Swap and resolve all player waves.
         self.stats["turns"] += 1
-        self.b.place(col, P)
-        self.resolve()
+        pair = self.choose_player_swap()
+        if pair is None:
+            self.b.reset(self.gem_rng)
+            pair = self.choose_player_swap()
+        i, j = pair
+        g = self.b.g
+        g[i], g[j] = g[j], g[i]
+        self.resolve_waves(P)
         if self.done:
             return
         if self.p_weak > 0:
             self.p_weak -= 1
 
     def enemy_turn(self):
-        self.potion_used = False
+        # Enemy Block expires at the start of its own turn; Blight ticks.
         self.e_block = 0
         if self.e_poison > 0:
-            pd = self.e_poison; self.e_poison -= 1
+            pd = self.e_poison
+            self.e_poison -= 1
             self.e_hp = max(0, self.e_hp - pd)
             if self.e_hp <= 0:
-                self.done = True; self.win = True; return
+                self.done = True
+                self.win = True
+                return
+        # Special countdown resolves before the enemy swap.
         self.special_in -= 1
         if self.special_in <= 0:
             self.special_in = self.e["every"]
-            sp = self.e["special"]
-            if "dmg" in sp:
-                self.deal_to_player(sp["dmg"])
-            if "block" in sp:
-                self.e_block += sp["block"]
-            if "heal" in sp:
-                self.e_hp = min(self.e_max, self.e_hp + sp["heal"])
-            if "weak" in sp:
-                self.p_weak = min(6, self.p_weak + sp["weak"])
-            if self.p_hp <= 0:
-                self.done = True; self.win = False; return
-        depth = self.ai_depth if self.ai_depth is not None else 2
-        col = choose_move(self.b, E, depth, self.rng)
-        if col < 0:
-            self.b = Board(); col = 3
-        self.b.place(col, E)
-        self.resolve()
+            self.execute_enemy_special()
+            if self.done:
+                return
+        if not self.b.has_valid_swap():
+            self.b.reset(self.gem_rng)
+        pair = choose_enemy_swap(self.b.g, self.gem_rng.s, self.ai_depth)
+        if pair is None:
+            self.b.reset(self.gem_rng)
+            pair = choose_enemy_swap(self.b.g, self.gem_rng.s, self.ai_depth)
+        if pair is None:
+            return
+        i, j = pair
+        g = self.b.g
+        g[i], g[j] = g[j], g[i]
+        self.resolve_waves(E)
         if self.done:
             return
         if self.e_vuln > 0:
@@ -499,14 +789,16 @@ class Battle:
 
     def run(self, max_turns=32):
         while not self.done and self.stats["turns"] < max_turns:
-            self.potion_used = False
             self.player_turn()
             if self.done:
                 break
             self.enemy_turn()
         if not self.done:
             self.win = False  # timeout counted as loss
-        self.st["hp"] = max(0, self.p_hp)
+        if self.win:
+            self.st["hp"] = max(1, min(self.p_max, self.p_hp))
+        else:
+            self.st["hp"] = max(0, self.p_hp)
         return self.win
 
 
@@ -517,7 +809,8 @@ def roll_rewards(unowned, rng):
     while len(picks) < 3 and pool:
         weights = [RARITY_W[RELICS[x][0]] for x in pool]
         x = rng.choices(pool, weights=weights, k=1)[0]
-        picks.append(x); pool.remove(x)
+        picks.append(x)
+        pool.remove(x)
     return picks
 
 
@@ -560,11 +853,14 @@ def simulate_run(hero_id, rng, path, camp_policy="smart", verbose=False):
                     st["gold"] -= price
                     st["relics"].append(rid)
                     if rid == "gilded_idol":
-                        st["max_hp"] += 5; st["hp"] += 5
+                        st["max_hp"] += 5
+                        st["hp"] += 5
             if st["potions"] < 2 and st["gold"] >= 24 and st["hp"] < st["max_hp"]:
-                st["gold"] -= 24; st["potions"] += 1
+                st["gold"] -= 24
+                st["potions"] += 1
             if st["gold"] >= 40:
-                st["gold"] -= 40; st["oath_bonus"] += 1
+                st["gold"] -= 40
+                st["oath_bonus"] += 1
             log.append(("camp", st["hp"], st["gold"], list(st["relics"])))
             continue
         e = ENEMIES[node]
@@ -575,21 +871,24 @@ def simulate_run(hero_id, rng, path, camp_policy="smart", verbose=False):
         # victory spoils
         gold = e["gold"]
         if "gilded_idol" in st["relics"]:
-            gold = int(round(gold * 1.3))
+            gold = godot_round(gold * 1.3)
         st["gold"] += gold
         if "saints_ashes" in st["relics"]:
             st["hp"] = min(st["max_hp"], st["hp"] + 10)
         st["xp"] += e["xp"]
         while st["xp"] >= xp_needed(st["level"]):
             st["xp"] -= xp_needed(st["level"])
-            st["level"] += 1; st["max_hp"] += 7; st["oath_bonus"] += 1
+            st["level"] += 1
+            st["max_hp"] += 7
+            st["oath_bonus"] += 1
             st["hp"] = min(st["max_hp"], st["hp"] + 15)
         unowned = [r for r in RELICS if r not in st["relics"]]
         if unowned:
             pick = pick_reward(hero_id, unowned, rng)
             st["relics"].append(pick)
             if pick == "gilded_idol":
-                st["max_hp"] += 5; st["hp"] += 5
+                st["max_hp"] += 5
+                st["hp"] += 5
         log.append((node, st["hp"], st["max_hp"], st["level"], st["gold"], list(st["relics"]), b.stats))
     return True, st, log, {}, "victory"
 
@@ -608,11 +907,11 @@ def _trial(task):
 
 def main():
     import multiprocessing as mp
-    runs = int(sys.argv[1]) if len(sys.argv) > 1 else 300
-    heroes = HEROES.keys()
+    runs = int(sys.argv[1]) if len(sys.argv) > 1 else 24
+    heroes = list(HEROES.keys())
     if len(sys.argv) > 2:
         heroes = [sys.argv[2]]
-    print(f"Simulating {runs} runs per hero/path for {list(heroes)} ...", flush=True)
+    print(f"Simulating {runs} match-3 runs per hero/path for {heroes} ...", flush=True)
     tasks = []
     for hero_id in heroes:
         for pi, path in enumerate(PATHS):
@@ -628,7 +927,9 @@ def main():
             if ok:
                 a["wins"] += 1
                 path_wins[hero_id][path] += 1
-                a["levels"].append(lvl); a["relics"].append(nrel); a["hp"].append(hp)
+                a["levels"].append(lvl)
+                a["relics"].append(nrel)
+                a["hp"].append(hp)
             else:
                 a["deaths"][fail] += 1
             done += 1

@@ -22,9 +22,9 @@ All audio in this folder is **original procedural synthesis**, generated from sc
 |---|---:|---|
 | `sfx/click.wav` | 0.08 s | Subtle wooden/metal UI click with a tiny body thump and room tick. |
 | `sfx/hover.wav` | 0.05 s | Very soft, rounded UI tick for hover/focus. |
-| `sfx/drop.wav` | 0.35 s | Heavy stone/coin token dropping into a slot: low thump, slot knock and settling metallic clinks. |
-| `sfx/match_player.wav` | 1.00 s | Bright heroic four-in-a-row chime arpeggio with sword-ring shimmer, low thump and high glints. |
-| `sfx/match_enemy.wav` | 1.00 s | Dark ominous four-in-a-row tolling bells descending to a tritone, grounded by a low boom. |
+| `sfx/drop.wav` | 0.35 s | Heavy sigil settling into place for a swap: low thump, stone knock and settling metallic clinks. |
+| `sfx/match_player.wav` | 1.00 s | Bright heroic match-three chime arpeggio with sword-ring shimmer, low thump and high glints. |
+| `sfx/match_enemy.wav` | 1.00 s | Dark ominous match-three tolling bells descending to a tritone, grounded by a low boom. |
 | `sfx/hit.wav` | 0.40 s | Dull, meaty impact with low body thump, armor crunch and a short metallic tick. |
 | `sfx/block.wav` | 0.50 s | Metallic shield clang: inharmonic ringing plate, bright impact shim and low thud. |
 | `sfx/heal.wav` | 0.70 s | Warm rising add9 pad swell, ascending chime sparkles and a soft airy glissando. |

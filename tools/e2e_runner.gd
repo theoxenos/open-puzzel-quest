@@ -46,18 +46,26 @@ func _bs():
 	return _screen()
 
 
-func _pick_col(bs) -> int:
+func _pick_swap(bs) -> Array:
 	var logic: BoardLogic = bs.logic
-	var w := logic.winning_moves(BoardLogic.PLAYER)
-	if not w.is_empty():
-		return w[0]
-	var b := logic.winning_moves(BoardLogic.ENEMY)
-	if not b.is_empty():
-		return b[0]
-	for c in [3, 2, 4, 1, 5, 0, 6]:
-		if logic.can_drop(c):
-			return c
-	return 0
+	var hint: Array = BattleAI.choose_swap(logic, 1)
+	if hint.size() == 2:
+		return hint
+	var swaps := logic.valid_swaps()
+	if not swaps.is_empty():
+		return swaps[0]
+	return []
+
+
+func _pick_invalid_swap(logic: BoardLogic) -> Array:
+	for r in BoardLogic.ROWS:
+		for c in BoardLogic.COLS:
+			for off in [Vector2i(1, 0), Vector2i(0, 1)]:
+				var a := Vector2i(c, r)
+				var b: Vector2i = a + off
+				if logic.in_bounds(b.y, b.x) and not logic.is_valid_swap(a, b):
+					return [a, b]
+	return []
 
 
 func _wait_battle_ready(label: String):
@@ -69,13 +77,25 @@ func _wait_battle_ready(label: String):
 	return _bs()
 
 
-func _play_battle(node_id: String, do_real_turn: bool = true, do_defeat_retry: bool = false) -> void:
+func _play_battle(node_id: String, do_real_turn: bool = true, do_defeat_retry: bool = false, do_invalid_probe: bool = false) -> void:
 	print("-- battle ", node_id)
 	main.call("_on_map_node_chosen", node_id)
 	var bs = await _wait_battle_ready(node_id + " initial")
 	_check(bs != null, "%s: battle screen ready" % node_id)
 	if bs == null:
 		return
+
+	if do_invalid_probe and bs != null:
+		var inv := _pick_invalid_swap(bs.logic)
+		if inv.size() == 2:
+			var turns_before: int = bs.turns_this_battle
+			var view = bs.get("_board_view")
+			view.call("activate_cell", inv[0])
+			view.call("activate_cell", inv[1])
+			await _wait_for(func(): return not bool(bs.get("_swap_animating")) and bool(bs._can_act()), 5.0, node_id + " invalid swap bounce")
+			_check(bs.turns_this_battle == turns_before and bs.turn == BoardLogic.PLAYER and bool(bs._can_act()), "%s: invalid swap bounces without ending the turn" % node_id)
+		else:
+			_check(false, "%s: could not find an invalid swap to probe" % node_id)
 
 	# Optional: test defeat + retry once.
 	if do_defeat_retry:
@@ -90,10 +110,14 @@ func _play_battle(node_id: String, do_real_turn: bool = true, do_defeat_retry: b
 		_check(bs != null and bs.player_hp == hp_before and run.hp == saved_hp, "%s: retry restored pre-battle HP (%d)" % [node_id, hp_before])
 
 	if do_real_turn and bs != null and not bs.battle_over:
-		var col := _pick_col(bs)
+		var swap := _pick_swap(bs)
 		bs._on_ability_pressed(0)  # real ability use (if affordable)
-		bs._on_column_clicked(col)
-		# Wait for the full turn cycle (drop, resolve, enemy turn) to finish or battle to end.
+		if swap.size() == 2:
+			# Drive the real BoardView click flow: select, then click the neighbor.
+			var view = bs.get("_board_view")
+			view.call("activate_cell", swap[0])
+			view.call("activate_cell", swap[1])
+		# Wait for the full turn cycle (swap, cascade resolution, enemy turn) to finish or battle to end.
 		await _wait_for(func():
 			return _kind() != "battle" or _bs().battle_over or _bs()._can_act()
 		, 45.0, node_id + " turn cycle")
@@ -172,7 +196,7 @@ func _run() -> void:
 	_check(run.hero_id == "knight" and run.hp == 66, "knight run initialised (66 HP)")
 
 	# Act 1
-	await _play_battle("goblin", true, false)
+	await _play_battle("goblin", true, false, true)
 	await _play_battle("orc", true, true)
 	await _wait_for(func(): return _kind() == "map", 20.0, "map after orc")
 	_check(run.current_node == "orc" and run.cleared.has("orc"), "orc node completed")

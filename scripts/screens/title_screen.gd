@@ -33,7 +33,7 @@ func _ready() -> void:
 	add_child(_embers)
 
 	# Top eyebrow
-	var eyebrow := GrimUI.label("A  G R I M D A R K   M A T C H - F O U R   R P G", 15, GrimUI.with_alpha(GrimUI.C_GOLD_BRIGHT, 0.92), "eyebrow_wide", HORIZONTAL_ALIGNMENT_CENTER)
+	var eyebrow := GrimUI.label("A  G R I M D A R K   M A T C H - T H R E E   R P G", 15, GrimUI.with_alpha(GrimUI.C_GOLD_BRIGHT, 0.92), "eyebrow_wide", HORIZONTAL_ALIGNMENT_CENTER)
 	eyebrow.anchor_left = 0.0
 	eyebrow.anchor_right = 1.0
 	eyebrow.offset_top = 34
@@ -74,7 +74,7 @@ func _ready() -> void:
 	tag_bg.offset_top = 316
 	tag_bg.offset_bottom = 360
 	add_child(tag_bg)
-	var tagline := GrimUI.label("FOUR SIGILS.   ONE THRONE.   NO MERCY.", 17, GrimUI.C_PARCHMENT, "eyebrow", HORIZONTAL_ALIGNMENT_CENTER)
+	var tagline := GrimUI.label("SIX SIGILS.   ONE THRONE.   NO MERCY.", 17, GrimUI.C_PARCHMENT, "eyebrow", HORIZONTAL_ALIGNMENT_CENTER)
 	tagline.add_theme_constant_override("line_spacing", 0)
 	tag_bg.add_child(tagline)
 

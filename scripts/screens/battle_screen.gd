@@ -1,7 +1,7 @@
 class_name BattleScreen
 extends Control
-## The dueling table: Connect-Four board with Oathlines, hero abilities, enemy AI
-## and all RPG combat state.
+## The dueling table: an 8x8 match-3 sigil board with Oathlines, hero abilities,
+## enemy AI and all RPG combat state.
 
 signal battle_finished(result: Dictionary)
 signal help_requested
@@ -44,6 +44,8 @@ var next_oath_extra := 0
 var first_oath_done := false
 var iron_rose_used := false
 var _potion_used_this_turn := false
+var _swap_animating := false
+var _hint_swap: Array = []
 var _float_lane := 0
 
 # --- UI references --------------------------------------------------------
@@ -345,7 +347,7 @@ func _build_player_panel() -> void:
 	var ab_title := GrimUI.label("OATH  ABILITIES", 12, accent.lerp(GrimUI.C_GOLD_BRIGHT, 0.3), "eyebrow")
 	ab_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	ab_head.add_child(ab_title)
-	var ab_hint := GrimUI.label("cast any number, then drop", 13, GrimUI.with_alpha(GrimUI.C_MUTED, 0.9), "italic", HORIZONTAL_ALIGNMENT_RIGHT)
+	var ab_hint := GrimUI.label("cast any number, then swap", 13, GrimUI.with_alpha(GrimUI.C_MUTED, 0.9), "italic", HORIZONTAL_ALIGNMENT_RIGHT)
 	ab_head.add_child(ab_hint)
 
 	for i in hero.abilities.size():
@@ -457,7 +459,7 @@ func _build_center() -> void:
 	center.add_child(_board_view)
 	_board_view.configure(String(hero.emblem), enemy.accent)
 	_board_view.bind_logic(logic)
-	_board_view.column_clicked.connect(_on_column_clicked)
+	_board_view.swap_requested.connect(_on_swap_requested)
 	_board_view.set_interactive(false)
 
 
@@ -643,7 +645,7 @@ func _build_enemy_panel() -> void:
 # =========================================================================
 
 func _can_act() -> bool:
-	return turn == PLAYER and not busy and not battle_over and not _ending
+	return turn == PLAYER and not busy and not battle_over and not _ending and not _swap_animating
 
 
 func _status_chip(text: String, color: Color) -> PanelContainer:
@@ -757,15 +759,23 @@ func _update_ui() -> void:
 	if can_act:
 		_refresh_hints()
 	else:
-		_board_view.set_hints([], [])
+		_board_view.set_hints([])
 
 
 func _refresh_hints() -> void:
 	if logic == null:
 		return
-	var mine := logic.winning_moves(PLAYER)
-	var theirs := logic.winning_moves(ENEMY)
-	_board_view.set_hints(mine, theirs)
+	if _hint_swap.is_empty():
+		var hint: Array = BattleAI.choose_swap(logic, 1)
+		if hint.is_empty():
+			var all := logic.valid_swaps()
+			if not all.is_empty():
+				hint = all[0]
+		_hint_swap = hint
+	if _hint_swap.is_empty():
+		_board_view.set_hints([])
+	else:
+		_board_view.set_hints([_hint_swap])
 
 
 func _set_banner(title: String, sub: String, kind: int = 0) -> void:
@@ -1034,7 +1044,7 @@ func _apply_enemy_oath(triggers: int, chain: int) -> void:
 		bits.append("Blight +%d" % int(enemy.oath_poison))
 	if total_thorns > 0:
 		bits.append("Thorns %d" % total_thorns)
-	_set_banner(title + "!", "%s's line answers  ·  %s" % [String(enemy.name).to_upper(), "  ·  ".join(bits)], 1)
+	_set_banner(title + "!", "%s's sigils answer  ·  %s" % [String(enemy.name).to_upper(), "  ·  ".join(bits)], 1)
 
 
 # =========================================================================
@@ -1165,13 +1175,28 @@ func _drink_potion() -> void:
 	_update_ui()
 
 
-func _on_column_clicked(col: int) -> void:
+func _on_swap_requested(a: Vector2i, b: Vector2i) -> void:
 	if not _can_act():
 		return
-	if not logic.can_drop(col):
-		Audio.sfx("error", -10.0)
+	if not logic.is_valid_swap(a, b):
+		_reject_swap(a, b)
 		return
-	_drop_player_token(col)
+	_play_player_swap(a, b)
+
+
+func _reject_swap(a: Vector2i, b: Vector2i) -> void:
+	if _swap_animating or busy or battle_over:
+		return
+	_swap_animating = true
+	_update_ui()
+	_set_banner("NO OATHLINE", "A swap must line up three matching sigils. Try the gold-marked pair.", 0)
+	await _board_view.animate_swap(a, b, false)
+	if not is_inside_tree():
+		return
+	_swap_animating = false
+	_update_ui()
+	if _can_act():
+		_set_banner("YOUR TURN", "That swap made no line. Cast an ability or try another pair.", 0)
 
 
 func _on_forfeit_pressed() -> void:
@@ -1180,16 +1205,20 @@ func _on_forfeit_pressed() -> void:
 	_finish_defeat(true)
 
 
-func _drop_player_token(col: int) -> void:
+func _play_player_swap(a: Vector2i, b: Vector2i) -> void:
 	if busy or battle_over:
 		return
 	busy = true
 	turns_this_battle += 1
 	run.turns_taken += 1
-	Audio.sfx("drop", -4.0)
-	var row := logic.place(col, PLAYER)
+	_hint_swap.clear()
 	_update_ui()
-	await _board_view.animate_drop(col, row, PLAYER)
+	Audio.sfx("drop", -4.0)
+	if not logic.swap_cells(a, b):
+		busy = false
+		_update_ui()
+		return
+	await _board_view.animate_swap(a, b, true)
 	if not is_inside_tree():
 		return
 	await _resolve_board(PLAYER)
@@ -1211,37 +1240,33 @@ func _drop_player_token(col: int) -> void:
 #  BOARD RESOLUTION
 # =========================================================================
 
-func _resolve_board(_dropper: int) -> void:
+func _resolve_board(actor: int) -> void:
 	var chain := 0
 	while not battle_over:
-		var runs := logic.find_lines()
+		var runs := logic.find_matches()
 		if runs.is_empty():
 			break
 		chain += 1
-		var p_trig := 0
-		var e_trig := 0
+		var triggers := 0
 		for run in runs:
-			if int(run.owner) == PLAYER:
-				p_trig += int(run.triggers)
-			else:
-				e_trig += int(run.triggers)
-		var line_title := "OATHLINE!"
-		if chain > 1:
-			line_title = "CHAIN  ×%d!" % chain
-		if p_trig > 0 and e_trig > 0:
-			_set_banner(line_title, "Both sides have drawn blood — the lines resolve together.", 2)
-		elif p_trig > 0:
-			_set_banner(line_title, "Your coins align. The Oathstrike answers.", 0)
+			triggers += int(run.triggers)
+		if actor == PLAYER:
+			var line_title := "OATHLINE!"
+			if chain > 1:
+				line_title = "CHAIN  ×%d!" % chain
+			_set_banner(line_title, "The sigils align. Your Oathstrike answers.", 0)
 		else:
-			_set_banner(line_title, "The ironstones align. The Hollow answers.", 1)
-		await _board_view.flash_lines(runs, 0.32)
+			var foe_title := "ENEMY OATHLINE!"
+			if chain > 1:
+				foe_title = "ENEMY CHAIN  ×%d!" % chain
+			_set_banner(foe_title, "The iron sigils align. The Hollow answers.", 1)
+		await _board_view.flash_matches(runs, 0.30)
 		if not is_inside_tree():
 			return
-		# Player resolves first; a slain enemy never answers.
-		if p_trig > 0:
-			_apply_player_oath(p_trig, chain)
-		if enemy_hp > 0 and e_trig > 0:
-			_apply_enemy_oath(e_trig, chain)
+		if actor == PLAYER:
+			_apply_player_oath(triggers, chain)
+		else:
+			_apply_enemy_oath(triggers, chain)
 		_update_ui()
 		if enemy_hp <= 0:
 			_finish_victory()
@@ -1249,16 +1274,17 @@ func _resolve_board(_dropper: int) -> void:
 		if player_hp <= 0:
 			_finish_defeat(false)
 			return
-		await _wait(0.26)
+		await _wait(0.22)
 		if not is_inside_tree():
 			return
-		var cells := logic.unique_line_cells(runs)
+		var cells := logic.unique_match_cells(runs)
 		logic.remove_cells(cells)
-		logic.apply_gravity()
 		await _board_view.clear_cells(cells)
 		if not is_inside_tree():
 			return
-		await _board_view.animate_gravity()
+		logic.apply_gravity()
+		logic.fill_empty()
+		await _board_view.animate_settle()
 		if not is_inside_tree():
 			return
 		_update_ui()
@@ -1266,20 +1292,19 @@ func _resolve_board(_dropper: int) -> void:
 			return
 	if battle_over:
 		return
-	if logic.is_full():
-		await _resolve_stalemate()
+	if not logic.has_valid_move():
+		await _resolve_reshuffle()
 
 
-func _resolve_stalemate() -> void:
-	_set_banner("STALEMATE", "The board is choked with tokens. Both sides shatter the field and begin anew.", 2)
-	Audio.sfx("match_enemy", -7.0)
-	_board_view.shake(8.0, 0.4)
-	var all_cells: Array = _board_view.tokens.keys()
-	await _board_view.clear_cells(all_cells)
+func _resolve_reshuffle() -> void:
+	_set_banner("THE SIGILS SHIFT", "No swaps remain. The board reshuffles itself.", 2)
+	Audio.sfx("spell", -8.0)
+	_board_view.shake(6.0, 0.32)
+	_hint_swap.clear()
+	logic.reset()
+	await _board_view.animate_shuffle()
 	if not is_inside_tree():
 		return
-	logic.reset()
-	_board_view.sync_instant(logic)
 	_update_ui()
 
 
@@ -1315,8 +1340,9 @@ func _start_player_turn() -> void:
 		if battle_over or not is_inside_tree():
 			return
 	busy = false
+	_hint_swap.clear()
 	_update_ui()
-	_set_banner("YOUR TURN", "Aether +%d.  Cast abilities, then drop a coin.  Gold diamond: your Oathline  ·  Red: enemy threat." % gain, 0)
+	_set_banner("YOUR TURN", "Aether +%d.  Cast abilities, then swap adjacent sigils to match three.  Gold markers: suggested swap." % gain, 0)
 	Audio.sfx("turn", -11.0)
 
 
@@ -1358,18 +1384,12 @@ func _execute_enemy_special() -> void:
 	await _wait(0.35)
 
 
-func _first_open_column() -> int:
-	for c in BoardLogic.COLS:
-		if logic.can_drop(c):
-			return c
-	return -1
-
-
 func _run_enemy_turn() -> void:
 	if battle_over or _ending:
 		return
 	turn = ENEMY
 	busy = true
+	_hint_swap.clear()
 	_update_ui()
 	_set_banner("ENEMY TURN", "%s weighs the board..." % String(enemy.name), 1)
 	await _wait(0.45)
@@ -1405,23 +1425,27 @@ func _run_enemy_turn() -> void:
 		await _wait(0.15)
 		if battle_over or not is_inside_tree():
 			return
-	# Think & drop
+	# Think & swap
 	await _wait(0.18)
 	if battle_over or not is_inside_tree():
 		return
-	var col := BattleAI.choose_column(logic, int(enemy.ai_depth), _ai_rng)
-	if col < 0:
-		col = _first_open_column()
-	if col < 0:
+	var swap: Array = BattleAI.choose_swap(logic, int(enemy.ai_depth), _ai_rng)
+	if swap.is_empty():
+		await _resolve_reshuffle()
+		if battle_over or not is_inside_tree():
+			return
+		swap = BattleAI.choose_swap(logic, int(enemy.ai_depth), _ai_rng)
+	if swap.is_empty():
 		return
-	_set_banner("ENEMY TURN", "%s drops an ironstone into column %d." % [String(enemy.name), col + 1], 1)
-	await _wait(0.22)
+	var a: Vector2i = swap[0]
+	var b: Vector2i = swap[1]
+	_set_banner("ENEMY TURN", "%s swaps two sigils..." % String(enemy.name), 1)
+	await _wait(0.2)
 	if battle_over or not is_inside_tree():
 		return
 	Audio.sfx("drop", -6.0)
-	var row := logic.place(col, ENEMY)
-	_update_ui()
-	await _board_view.animate_drop(col, row, ENEMY)
+	logic.swap_cells(a, b)
+	await _board_view.animate_swap(a, b, true)
 	if not is_inside_tree():
 		return
 	await _resolve_board(ENEMY)
@@ -1502,27 +1526,27 @@ func _finish_defeat(forfeit: bool) -> void:
 
 func _defeat_tip(forfeit: bool) -> String:
 	if forfeit:
-		return "You yielded the field. When you return, watch the gold diamonds — they mark columns where your drop completes an Oathline, and every trigger restores Aether for your abilities."
+		return "You yielded the field. When you return, use the gold markers as a hint, plan cascades, and spend Aether on abilities before you swap."
 	match String(enemy.id):
 		"goblin":
-			return "Grikk is fragile but sly. Complete your own Oathlines before he completes his — each trigger also gives you Aether for Shield Bash and Lay on Hands."
+			return "Grikk is fragile but sly. Take your Oathline matches before he takes his — each trigger also gives you Aether for Shield Bash and Lay on Hands."
 		"ghoul":
-			return "Marrow-Eater heals from its Oathlines, so every column you concede costs you twice. Block its lines and burst it down with Oathstrikes."
+			return "Marrow-Eater heals from its Oathlines, so every turn you concede costs you twice. Favor 4- and 5-sigil matches and burst it down with Oathstrikes."
 		"orc":
-			return "Grulnak gains Block whenever his Oathlines resolve. Deny him lines altogether, and use Hunter's Mark or Pyre of Judgement to multiply your damage."
+			return "Grulnak gains Block whenever his Oathlines resolve. Use big matches and cascades to outpace his Block, and save Hunter's Mark or Pyre of Judgement for burst turns."
 		"cultist":
 			return "Sister Mordra's Blight ignores Block and grows every turn. Strike first, keep your Oathlines coming, and do not let the fight drag on."
 		"barrow":
-			return "The Barrow Knight hides behind Block gained from its Oathlines. Vulnerable and big Oathstrikes end it faster than chip damage."
+			return "The Barrow Knight hides behind Block gained from its Oathlines. Vulnerable and larger Oathstrikes end it faster than chip damage."
 		"ogre":
 			return "Bolg's Bile Spray stacks Blight fast. Watch the special countdown on the right, race its health down, and drink a draught before Blight stacks too high."
 		"adept":
-			return "Cinder-Adept Vey unleashes Immolate every second turn. Keep Block up and end the turn with an Oathline whenever you can."
+			return "Cinder-Adept Vey unleashes Immolate every second turn. Keep Block up and favor 4- and 5-sigil matches whenever you can."
 		"blackguard":
-			return "The Blackguard's Dread Decree stacks Weak, dulling your damage. Cast your strongest abilities before Weak piles up, and block its Oathlines."
+			return "The Blackguard's Dread Decree stacks Weak, dulling your damage. Cast your strongest abilities before Weak piles up, and outpace its Oathlines with cascades."
 		"hollowking":
-			return "Malrec heals, gains Block and inflicts Weak with every Oathline, and Soul Harvest restores him further. Build chains, mark him Vulnerable, and never leave a red diamond unanswered."
-	return "Watch the red diamonds: they show where the enemy can finish an Oathline next turn. Block those columns, and look for gold diamonds of your own."
+			return "Malrec heals, gains Block and inflicts Weak with every Oathline, and Soul Harvest restores him further. Build chains, mark him Vulnerable, and make every suggested swap count."
+	return "Use the gold markers as your hint, plan swaps that set up cascades, and spend Aether before making your move."
 
 
 # =========================================================================
@@ -1560,35 +1584,26 @@ func _unhandled_key_input(event: InputEvent) -> void:
 			_drink_potion()
 			accept_event()
 		KEY_SPACE, KEY_ENTER, KEY_KP_ENTER:
-			var col := _board_view.get_hover_column()
-			if col < 0:
-				col = 3
-			_on_column_clicked(col)
+			_board_view.activate_cursor()
 			accept_event()
 		KEY_A, KEY_LEFT:
-			_move_selection(-1)
+			_move_cursor(Vector2i(-1, 0))
 			accept_event()
 		KEY_D, KEY_RIGHT:
-			_move_selection(1)
+			_move_cursor(Vector2i(1, 0))
 			accept_event()
-		KEY_Q:
-			_move_selection(-2)
+		KEY_W, KEY_UP:
+			_move_cursor(Vector2i(0, -1))
 			accept_event()
-		KEY_E:
-			_move_selection(2)
+		KEY_S, KEY_DOWN:
+			_move_cursor(Vector2i(0, 1))
+			accept_event()
+		KEY_ESCAPE:
+			_board_view.clear_selection()
 			accept_event()
 
 
-func _move_selection(dir: int) -> void:
+func _move_cursor(delta: Vector2i) -> void:
 	if not _can_act():
 		return
-	var cur := _board_view.get_hover_column()
-	if cur < 0:
-		cur = 3
-	for step in BoardLogic.COLS:
-		var nxt := posmod(cur + dir, BoardLogic.COLS)
-		cur = nxt
-		if logic.can_drop(cur):
-			_board_view.set_hover_column(cur)
-			Audio.hover()
-			return
+	_board_view.move_cursor(delta)

@@ -63,7 +63,7 @@ func _ready() -> void:
 	story_l.add_theme_constant_override("line_spacing", 0)
 	v.add_child(story_l)
 
-	var tip_text := String(result.get("tip", "Watch the red diamonds: they warn where the enemy can complete an Oathline next turn. Block those columns, and build two threats at once."))
+	var tip_text := String(result.get("tip", "Use the gold markers as a hint, look for cascades, and spend Aether before you swap. Every Oathline trigger restores Aether, and if no legal swap remains the board redeals."))
 	var tip_panel := PanelContainer.new()
 	tip_panel.add_theme_stylebox_override("panel", GrimUI.make_style(Color(0.03, 0.024, 0.035, 0.7), GrimUI.with_alpha(GrimUI.C_GOLD, 0.28), 1, 3, 18, 11))
 	v.add_child(tip_panel)

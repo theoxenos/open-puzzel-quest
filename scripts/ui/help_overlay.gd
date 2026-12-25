@@ -26,6 +26,25 @@ class DiamondChip:
 		GrimUI.draw_diamond(self, c, radius, color)
 
 
+class GemChip:
+	extends Control
+	var color := Color.WHITE
+
+	func _init(p_color: Color, p_size: float = 15.0) -> void:
+		color = p_color
+		custom_minimum_size = Vector2(p_size, p_size)
+		mouse_filter = Control.MOUSE_FILTER_IGNORE
+		size_flags_vertical = Control.SIZE_SHRINK_CENTER
+
+	func _draw() -> void:
+		var c := size * 0.5
+		var r := minf(size.x, size.y) * 0.5
+		GrimUI.draw_diamond(self, c, r, Color(0.03, 0.025, 0.035, 0.95))
+		GrimUI.draw_diamond(self, c, r * 0.82, color)
+		GrimUI.draw_diamond(self, c + Vector2(-r * 0.18, -r * 0.2), r * 0.32, Color(1.0, 1.0, 1.0, 0.45))
+		GrimUI.draw_diamond(self, c + Vector2(r * 0.16, r * 0.22), r * 0.26, Color(0.0, 0.0, 0.0, 0.18))
+
+
 func _ready() -> void:
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	mouse_filter = Control.MOUSE_FILTER_STOP
@@ -95,7 +114,7 @@ func _ready() -> void:
 	div.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	root.add_child(div)
 
-	# Columns
+	# Two-pane layout
 	var cols := HBoxContainer.new()
 	cols.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	cols.add_theme_constant_override("separation", 34)
@@ -121,22 +140,22 @@ func _ready() -> void:
 	cols.add_child(sep)
 	cols.move_child(sep, 1)
 
-	left.add_child(_section("THE DUEL", "war", "You and your foe take turns dropping tokens into a 7×6 board. Connect four of your own tokens — across, down or diagonally — to complete an Oathline and unleash your Oathstrike. Break the enemy's Oathlines before they break you, and reduce their HP to zero to win.", GrimUI.C_GOLD))
-	left.add_child(_section("OATHLINES SHATTER", "shatter", "Completed lines glow, strike, then shatter. Their tokens leave the board and everything above falls — which can trigger chain reactions for either side. A run of five counts as two triggers, six as three. Your drop can start a chain; so can the enemy's.", Color("#e07a4a")))
-	left.add_child(_section("AETHER & ABILITIES", "spark", "Gain 1 Aether each turn (Oathkeeper's Seal grants one more). Every one of your Oathstrike triggers also grants 1 Aether. Spend it on your three hero abilities at any time during your turn — then drop a token to end it. You may cast several abilities in one turn if you can pay.", Color("#7fc9e8")))
-	left.add_child(_section("BLOCK, WEAK & MORE", "shield", "Block absorbs damage and expires at the start of your next turn. Weak lowers outgoing damage by 25%. Vulnerable raises incoming damage by 50%. Blight deals its value at the start of your turn, ignores Block, then drops by 1. Casting an ability does not end your turn.", Color("#9fb4cf")))
+	left.add_child(_section("THE DUEL", "war", "You and your foe share an 8×8 board of six kinds of sigils — neither side owns them. Swap two orthogonally adjacent sigils to form a line of 3+ matching sigils: an Oathline. Illegal swaps bounce back and do not end your turn. Reduce the enemy's HP to zero to win.", GrimUI.C_GOLD))
+	left.add_child(_section("OATHLINES & CASCADES", "shatter", "Matched sigils shatter, the rest fall, and new sigils fill from above. Cascades resolve automatically in waves (CHAIN ×N), and every wave's triggers belong to the side whose turn it is. 3 in a row = 1 Oathstrike trigger, 4 = 2, 5+ = 3; crossing horizontal and vertical matches each count separately.", Color("#e07a4a")))
+	left.add_child(_section("AETHER & ABILITIES", "spark", "Gain 1 Aether at the start of your turn (Oathkeeper's Seal adds 1 more), and each of your Oathstrike triggers restores 1 more. Cast any number of affordable abilities before you swap — casting never ends your turn.", Color("#7fc9e8")))
+	left.add_child(_section("BLOCK, WEAK & MORE", "shield", "Block absorbs damage and expires at the start of your next turn. Weak lowers outgoing damage by 25%. Vulnerable raises incoming damage by 50%. Blight deals its value at the start of your turn, ignores Block, then decreases by 1.", Color("#9fb4cf")))
 
-	right.add_child(_section("YOUR TURN AT A GLANCE", "turn", "Cast abilities (optional), then drop a token into any non-full column. If your drop completes an Oathline, it resolves immediately. Then the enemy takes their turn: their special ability counts down, they drop a token, and their Oathlines resolve.", GrimUI.C_GOLD))
+	right.add_child(_section("YOUR TURN AT A GLANCE", "turn", "Gain Aether and trigger start-of-turn effects. Cast abilities, optionally drink one Healing Draught, then swap two adjacent sigils. A legal swap resolves with all its cascades, then the enemy takes its turn.", GrimUI.C_GOLD))
 	right.add_child(_legend_block())
-	right.add_child(_section("READING THE BOARD", "eye", "Gold diamonds over a column mark a winning drop for you this turn. Red diamonds mark a column where the enemy could complete an Oathline next turn. Use them to spot threats — or to build a double threat the enemy cannot block.", Color("#c9a2e0")))
-	right.add_child(_section("CONTROLS", "keys", "Mouse: hover a column and click to drop; click an ability to cast it. Keys: A/D or Left/Right select a column · Space/Enter drops · 1, 2, 3 cast abilities · P drinks a potion · H opens this primer · M toggles sound · Esc closes dialogs.", Color("#a9b6c4")))
+	right.add_child(_section("THE ENEMY & THE BOARD", "foe", "On the enemy's turn its Block expires, Blight ticks, and its special countdown advances (firing at zero). It then chooses a legal swap and collects any cascades. If no legal swaps remain, the sigils shift and the board is redealt.", Color("#c9a2e0")))
+	right.add_child(_section("CONTROLS", "keys", "Mouse: click a sigil, then an adjacent sigil to swap (click it again to deselect). Keys: Arrows or WASD move the cursor · Space/Enter selects, then confirms the swap · 1/2/3 cast abilities · P drinks a Healing Draught · H or F1 opens this primer · M toggles sound · Esc closes overlays.", Color("#a9b6c4")))
 
 	var footer := HBoxContainer.new()
 	footer.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	root.add_child(footer)
 	var tip_icon := SigilBadge.new("flame", GrimUI.C_GOLD, 24.0)
 	footer.add_child(tip_icon)
-	var tip := GrimUI.label("Tip: Hovering a column shows exactly where your token will land. A fallen hero may always retry the battle — the pilgrimage remembers your camp.", 15, GrimUI.with_alpha(GrimUI.C_MUTED, 0.95), "italic")
+	var tip := GrimUI.label("Tip: Every legal swap can cascade into extra Oathlines — for you or the enemy. A fallen hero may always retry the battle; the pilgrimage remembers your camp.", 15, GrimUI.with_alpha(GrimUI.C_MUTED, 0.95), "italic")
 	tip.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	tip.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	footer.add_child(tip)
@@ -157,6 +176,7 @@ func _icon_for(kind: String) -> String:
 		"spark": return "aether"
 		"shield": return "shield"
 		"turn": return "sword"
+		"foe": return "enemycrest"
 		"eye": return "eye"
 		"keys": return "arrow"
 	return "charm"
@@ -182,6 +202,19 @@ func _section(title: String, icon_kind: String, body: String, color: Color) -> V
 	return v
 
 
+func _trigger_example(count: int, suffix: String) -> HBoxContainer:
+	var group := HBoxContainer.new()
+	group.add_theme_constant_override("separation", 3)
+	group.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	for i in count:
+		group.add_child(GemChip.new(GrimUI.C_GOLD_BRIGHT, 13.0))
+	if suffix != "":
+		var plus := GrimUI.label(suffix, 14, GrimUI.with_alpha(GrimUI.C_GOLD_BRIGHT, 0.9), "label")
+		plus.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		group.add_child(plus)
+	return group
+
+
 func _legend_block() -> VBoxContainer:
 	var v := VBoxContainer.new()
 	v.add_theme_constant_override("separation", 4)
@@ -194,46 +227,52 @@ func _legend_block() -> VBoxContainer:
 	head.add_child(badge)
 	head.add_child(GrimUI.label("THE BOARD AT A GLANCE", 14, GrimUI.C_GOLD_BRIGHT, "eyebrow"))
 
+	# Six kinds of sigil: no side owns them.
+	var sigil_colors: Array[Color] = [
+		Color("#e8583f"), Color("#f0b94d"), Color("#4fbf7a"),
+		Color("#4f9fe0"), Color("#a274e0"), Color("#9fd9e6"),
+	]
 	var row1 := HBoxContainer.new()
-	row1.add_theme_constant_override("separation", 8)
+	row1.add_theme_constant_override("separation", 4)
 	row1.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	v.add_child(row1)
-	var you := SigilBadge.new("knight", Color("#f0c070"), 28.0, Color(0.35, 0.17, 0.1, 1.0), GrimUI.C_GOLD_BRIGHT)
-	row1.add_child(you)
-	row1.add_child(GrimUI.label("Your coin (gold, round)", 15, GrimUI.C_PARCHMENT, "label"))
+	for col in sigil_colors:
+		row1.add_child(GemChip.new(col, 15.0))
 	var gap := Control.new()
-	gap.custom_minimum_size = Vector2(10, 0)
+	gap.custom_minimum_size = Vector2(4, 0)
 	gap.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	row1.add_child(gap)
-	var foe := SigilBadge.new("enemycrest", Color("#bcd9a8"), 28.0, Color(0.07, 0.08, 0.085, 1.0), Color("#6c9a4f"))
-	row1.add_child(foe)
-	row1.add_child(GrimUI.label("Foe's ironstone (black, octagonal)", 15, GrimUI.C_PARCHMENT, "label"))
+	var kinds := GrimUI.label("Six kinds of sigil — neither side owns them", 15, GrimUI.C_PARCHMENT, "body_medium")
+	kinds.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	row1.add_child(kinds)
 
+	# Trigger scaling: 3 = 1, 4 = 2, 5+ = 3.
 	var row2 := HBoxContainer.new()
-	row2.add_theme_constant_override("separation", 8)
+	row2.add_theme_constant_override("separation", 12)
 	row2.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	v.add_child(row2)
-	var chip_h := HBoxContainer.new()
-	chip_h.add_theme_constant_override("separation", 6)
-	chip_h.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	row2.add_child(chip_h)
-	chip_h.add_child(DiamondChip.new(Color("#ffd985"), 5.5))
-	var hl := GrimUI.label("Gold diamond: your Oathline-ready column", 15, GrimUI.C_TEXT, "body_medium")
-	hl.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	chip_h.add_child(hl)
+	row2.add_child(_trigger_example(3, ""))
+	var l1 := GrimUI.label("= 1 trigger", 14.5, GrimUI.C_TEXT, "body_medium")
+	l1.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	row2.add_child(l1)
+	row2.add_child(_trigger_example(4, ""))
+	var l2 := GrimUI.label("= 2 triggers", 14.5, GrimUI.C_TEXT, "body_medium")
+	l2.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	row2.add_child(l2)
+	row2.add_child(_trigger_example(5, "+"))
+	var l3 := GrimUI.label("= 3 triggers", 14.5, GrimUI.C_TEXT, "body_medium")
+	l3.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	row2.add_child(l3)
 
+	# Suggested-swap hint marker.
 	var row3 := HBoxContainer.new()
 	row3.add_theme_constant_override("separation", 8)
 	row3.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	v.add_child(row3)
-	var chip_d := HBoxContainer.new()
-	chip_d.add_theme_constant_override("separation", 6)
-	chip_d.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	row3.add_child(chip_d)
-	chip_d.add_child(DiamondChip.new(Color("#ff6a52"), 5.5))
-	var dl := GrimUI.label("Red diamond: enemy could strike here next turn", 15, GrimUI.C_TEXT, "body_medium")
-	dl.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	chip_d.add_child(dl)
+	row3.add_child(DiamondChip.new(Color("#ffd985"), 5.0))
+	var hl := GrimUI.label("Gold pulse: suggested swap on your turn", 15, GrimUI.C_TEXT, "body_medium")
+	hl.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	row3.add_child(hl)
 	return v
 
 

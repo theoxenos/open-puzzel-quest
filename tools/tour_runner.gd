@@ -27,6 +27,53 @@ func _screen() -> Control:
 	return main.get("_screen") as Control
 
 
+func _prepare_safe_board(bs, max_triggers: int = 2) -> Array:
+	# Reset to a board whose suggested swap resolves in a small cascade, so the
+	# visual tour can show a full turn without accidentally ending the fight.
+	var logic: BoardLogic = bs.get("logic")
+	var hint: Array = []
+	for attempt in 80:
+		logic.reset()
+		hint = BattleAI.choose_swap(logic, 1)
+		if hint.size() == 2:
+			var probe := logic.clone()
+			var probe_res := probe.apply_move(hint[0], hint[1])
+			if int(probe_res.triggers) <= max_triggers and int(probe_res.steps) >= 1:
+				break
+	bs.set("_hint_swap", [])
+	bs.get("_board_view").call("sync_instant", logic)
+	bs.call("_update_ui")
+	return hint
+
+
+func _wait_flash(bs, timeout_sec: float = 5.0) -> bool:
+	var elapsed := 0.0
+	while elapsed < timeout_sec:
+		if _screen() != bs:
+			return false
+		var bv = bs.get("_board_view")
+		if bv != null:
+			var runs: Array = bv.get("_flash_runs")
+			if not runs.is_empty():
+				return true
+		await _wait(0.02)
+		elapsed += 0.02
+	return false
+
+
+func _wait_idle(bs, timeout_sec: float = 20.0) -> void:
+	var elapsed := 0.0
+	while elapsed < timeout_sec:
+		if _screen() != bs:
+			return
+		if bool(bs.get("battle_over")):
+			return
+		if int(bs.get("turn")) == 1 and not bool(bs.get("busy")) and not bool(bs.get("_swap_animating")):
+			return
+		await _wait(0.25)
+		elapsed += 0.25
+
+
 func _run() -> void:
 	root.size = Vector2i(1600, 900)
 	var udir := DirAccess.open("user://")
@@ -62,68 +109,62 @@ func _run() -> void:
 	main.call("_on_map_node_chosen", "goblin")
 	await _wait(1.7)
 	var bs = _screen()
+	_prepare_safe_board(bs, 2)
+	await _wait(0.35)
 	await _capture("t05_battle_start.png")
 
-	# Cast two abilities, then drop center
+	# Cast two abilities, then swap the suggested pair.
 	bs.call("_on_ability_pressed", 1)
 	await _wait(0.35)
 	bs.call("_on_ability_pressed", 0)
 	await _wait(0.45)
 	await _capture("t06_battle_cast.png")
-	bs.call("_on_column_clicked", 3)
-	await _wait(7.2)
-	await _capture("t07_battle_after_turn1.png")
-
-	# Inject a crafted board so we can show hints + an Oathline flash.
 	if _screen() == bs and not bool(bs.get("battle_over")):
-		var logic: BoardLogic = bs.get("logic")
-		# Wait until player's turn is idle (turn == 1 and not busy)
-		for i in 30:
-			if int(bs.get("turn")) == 1 and not bool(bs.get("busy")):
-				break
-			await _wait(0.5)
-		logic.reset()
-		# bottom row: player at 0,1,2 ; enemy at 4,5 ; second row enemy 6 under etc.
-		logic.grid[5][0] = BoardLogic.PLAYER
-		logic.grid[5][1] = BoardLogic.PLAYER
-		logic.grid[5][2] = BoardLogic.PLAYER
-		logic.grid[5][4] = BoardLogic.ENEMY
-		logic.grid[5][5] = BoardLogic.ENEMY
-		logic.grid[4][4] = BoardLogic.ENEMY
-		logic.grid[4][3] = BoardLogic.ENEMY
-		logic.grid[4][1] = BoardLogic.ENEMY
-		logic.grid[5][6] = BoardLogic.ENEMY
-		logic.grid[4][6] = BoardLogic.ENEMY
-		logic.grid[3][6] = BoardLogic.ENEMY
-		logic.grid[3][5] = BoardLogic.ENEMY
-		bs.get("_board_view").call("sync_instant", logic)
+		# Keep the demo fight alive through the first turn so the tour can show it.
+		bs.set("enemy_hp", bs.get("enemy_max_hp"))
+		bs.set("enemy_vuln", 0)
 		bs.call("_update_ui")
-		await _wait(0.35)
-		await _capture("t08_battle_hints.png")
-		bs.call("_on_column_clicked", 3)
-		await _wait(0.75)
-		await _capture("t09_battle_oathline_flash.png")
-		await _wait(6.5)
-		await _capture("t10_battle_after_oath.png")
+		var first_swap: Array = BattleAI.choose_swap(bs.logic, 1)
+		if first_swap.size() == 2:
+			bs.call("_on_swap_requested", first_swap[0], first_swap[1])
+		await _wait_idle(bs, 15.0)
+		await _wait(0.25)
+		await _capture("t07_battle_after_turn1.png")
+
+	# Fresh board so the hint markers and Oathline flash are easy to read.
+	if _screen() == bs and not bool(bs.get("battle_over")):
+		await _wait_idle(bs, 12.0)
+		if _screen() == bs and not bool(bs.get("battle_over")):
+			var hinted: Array = _prepare_safe_board(bs, 2)
+			await _wait(0.4)
+			await _capture("t08_battle_hints.png")
+			bs.set("enemy_hp", bs.get("enemy_max_hp"))
+			bs.set("enemy_vuln", 0)
+			bs.call("_update_ui")
+			if hinted.size() == 2:
+				bs.call("_on_swap_requested", hinted[0], hinted[1])
+				await _wait_flash(bs, 5.0)
+				await _wait(0.03)
+				await _capture("t09_battle_oathline_flash.png")
+				await _wait_idle(bs, 15.0)
+				await _wait(0.25)
+				await _capture("t10_battle_after_oath.png")
 
 		# Finish the fight and view the reward screen.
-		for i in 30:
-			if int(bs.get("turn")) == 1 and not bool(bs.get("busy")):
-				break
-			await _wait(0.5)
+		await _wait_idle(bs, 12.0)
 		if _screen() == bs and not bool(bs.get("battle_over")):
 			bs.set("enemy_hp", 0)
 			bs.call("_finish_victory")
 			await _wait(1.8)
+		if _screen() != null and _screen().has_method("_on_card_picked"):
 			await _capture("t11_reward.png")
 			var rs = _screen()
-			if rs != null and rs.has_method("_on_card_picked"):
-				rs.call("_on_card_picked", 0)
-				await _wait(0.35)
-				await _capture("t12_reward_selected.png")
-				rs.call("_on_claim")
-				await _wait(1.4)
-				await _capture("t13_map_after_battle.png")
+			rs.call("_on_card_picked", 0)
+			await _wait(0.35)
+			await _capture("t12_reward_selected.png")
+			rs.call("_on_claim")
+			await _wait(1.4)
+			await _capture("t13_map_after_battle.png")
 
 	# Camp (jump directly; give gold to show shop)
 	var run: RunState = main.get("run")

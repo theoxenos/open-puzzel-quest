@@ -74,7 +74,7 @@ func _ready() -> void:
 	if int(result.get("levels", 0)) > 0:
 		chips.add_child(_pill("crown", "LEVEL UP  ·  LEVEL %d" % run.level, Color("#f5d48c")))
 	if int(result.get("oathlines", 0)) > 0:
-		chips.add_child(_pill("flame", "OATHLINES  %d" % int(result.get("oathlines", 0)), Color("#f09b58")))
+		chips.add_child(_pill("flame", "OATHLINE TRIGGERS  %d" % int(result.get("oathlines", 0)), Color("#f09b58")))
 
 	# Reward cards
 	var row := HBoxContainer.new()
