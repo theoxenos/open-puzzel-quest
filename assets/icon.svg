@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="40%" r="70%">
+      <stop offset="0%" stop-color="#2a202c"/>
+      <stop offset="100%" stop-color="#0b090e"/>
+    </radialGradient>
+    <radialGradient id="coin" cx="38%" cy="32%" r="75%">
+      <stop offset="0%" stop-color="#f6d58c"/>
+      <stop offset="55%" stop-color="#d8a84e"/>
+      <stop offset="100%" stop-color="#8b5a25"/>
+    </radialGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="22" fill="url(#bg)" stroke="#d8a84e" stroke-width="3"/>
+  <rect x="11" y="11" width="106" height="106" rx="17" fill="none" stroke="#8c6a32" stroke-width="1.5" opacity="0.7"/>
+  <circle cx="64" cy="64" r="43" fill="#3a1b12" stroke="#e6bd72" stroke-width="2"/>
+  <circle cx="64" cy="62" r="38" fill="url(#coin)"/>
+  <circle cx="64" cy="62" r="31" fill="none" stroke="#7b3c20" stroke-width="2" opacity="0.55"/>
+  <path d="M64 33 C72 45 82 52 82 65 C82 77 74 86 64 86 C54 86 46 77 46 65 C46 54 54 50 57 40 C60 45 62 38 64 33 Z" fill="#3a1b12"/>
+  <path d="M64 55 C69 62 73 66 73 72 C73 78 69 82 64 82 C59 82 55 78 55 72 C55 66 60 63 64 55 Z" fill="#f3cf7e"/>
+  <path d="M64 67 C66 70 68 72 68 75 C68 78 66 79 64 79 C62 79 60 78 60 75 C60 72 62 70 64 67 Z" fill="#3a1b12"/>
+  <path d="M44 26 L49 36 L44 34 Z M84 26 L79 36 L84 34 Z" fill="#f3cf7e"/>
+</svg>

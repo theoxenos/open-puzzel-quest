@@ -1,0 +1,6 @@
+# Godot import cache
+.godot/
+
+# Python tooling
+__pycache__/
+*.pyc
